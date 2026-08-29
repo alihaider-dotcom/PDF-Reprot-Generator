@@ -53,10 +53,17 @@ ORDER BY day ASC;
 ## API behaviour
 
 - `GET /health` → returns `{ "status": "ok" }`
-- `POST /reports` → generates a PDF report, stores it on disk, and returns `201` with an `id` and a file link
+- `POST /reports` → enqueues a PDF report job and immediately returns `202` with the job id and status while the PDF is built in the background
+- `GET /reports/:id/status` → returns the job status (`queued`, `running`, `completed`, `failed`)
 - `GET /reports/:id` → returns the metadata row including the downloadable link
 - `GET /reports/:id/file` → serves the PDF file from disk
 - Duplicate requests on the same day return the same `id` and create only one file unless `force` is supplied.
+
+## Background-job pattern
+
+This version demonstrates the exact job pattern discussed in the workshop: the request accepts the work quickly, stores the job state in SQLite, and a background task performs the PDF rendering off-thread instead of blocking the HTTP response. A scheduled daily job also runs at 02:00 to generate a report automatically when needed.
+
+The point where I would move this work out of the request is when the report takes long enough to block a user or when multiple users submit it at once; that is where a queue or scheduler becomes the right production pattern.
 
 ## Proof of download
 
@@ -81,6 +88,10 @@ This downloads a real PDF generated from the seeded SQLite data.
 At what point would I move this work out of the request? I would move it out when the endpoint begins to block users for several seconds or when multiple requests could pile up at once, because the web request becomes fragile and keeps the user waiting.
 
 What problem does the duplicate-check protect against? It protects against accidental double-clicks and retry storms, which can create duplicate invoice or email jobs for the same person; a missing check can easily trigger the same report twice and cost money.
+
+## Stretch: job scheduler notes
+
+The background job pattern is now implemented with a queued status and an automatic daily report task. This mirrors the workshop's AI/job lesson: the HTTP request returns immediately, while the heavy PDF work runs asynchronously in the background.
 
 ## Screenshot
 

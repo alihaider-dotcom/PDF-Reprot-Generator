@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from playwright.sync_api import sync_playwright
@@ -16,6 +17,7 @@ REPORTS_DIR = Path("reports")
 REPORTS_DIR.mkdir(exist_ok=True)
 
 app = FastAPI(title="PDF Report Generator")
+scheduler = AsyncIOScheduler()
 
 
 def get_connection() -> sqlite3.Connection:
@@ -41,17 +43,44 @@ def init_db() -> None:
             """
             CREATE TABLE IF NOT EXISTS reports (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                path TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                path TEXT,
+                created_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                payload TEXT,
+                error TEXT
             )
             """
         )
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(reports)").fetchall()]
+        if "status" not in columns:
+            conn.execute("ALTER TABLE reports ADD COLUMN status TEXT NOT NULL DEFAULT 'pending'")
+        if "payload" not in columns:
+            conn.execute("ALTER TABLE reports ADD COLUMN payload TEXT")
+        if "error" not in columns:
+            conn.execute("ALTER TABLE reports ADD COLUMN error TEXT")
         conn.commit()
 
 
 @app.on_event("startup")
 def startup_event() -> None:
     init_db()
+    if not scheduler.running:
+        scheduler.start()
+    scheduler.add_job(
+        generate_daily_report,
+        "cron",
+        hour=2,
+        minute=0,
+        id="daily_report_job",
+        replace_existing=True,
+        max_instances=1,
+    )
+
+
+@app.on_event("shutdown")
+def shutdown_event() -> None:
+    if scheduler.running:
+        scheduler.shutdown()
 
 
 def seed_database() -> None:
@@ -289,6 +318,47 @@ def get_latest_report_for_today() -> dict[str, Any] | None:
     return dict(report)
 
 
+async def generate_report_job(report_id: int) -> None:
+    try:
+        with get_connection() as conn:
+            conn.execute("UPDATE reports SET status = ? WHERE id = ?", ("running", report_id))
+            conn.commit()
+
+        file_path = await generate_report_pdf(report_id)
+
+        with get_connection() as conn:
+            conn.execute(
+                "UPDATE reports SET path = ?, status = ?, error = ? WHERE id = ?",
+                (file_path, "completed", None, report_id),
+            )
+            conn.commit()
+    except Exception as exc:
+        with get_connection() as conn:
+            conn.execute(
+                "UPDATE reports SET status = ?, error = ? WHERE id = ?",
+                ("failed", str(exc), report_id),
+            )
+            conn.commit()
+
+
+def enqueue_report_task(report_id: int) -> None:
+    asyncio.create_task(generate_report_job(report_id))
+
+
+def generate_daily_report() -> None:
+    existing = get_latest_report_for_today()
+    if existing is not None:
+        return
+    with get_connection() as conn:
+        cursor = conn.execute(
+            "INSERT INTO reports (path, created_at, status, payload) VALUES (?, ?, ?, ?)",
+            (None, datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"), "pending", "scheduled"),
+        )
+        report_id = cursor.lastrowid
+        conn.commit()
+    enqueue_report_task(report_id)
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -308,21 +378,33 @@ async def create_report(request: Request) -> JSONResponse:
 
     with get_connection() as conn:
         cursor = conn.execute(
-            "INSERT INTO reports (path, created_at) VALUES (?, ?)",
-            ("", datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")),
+            "INSERT INTO reports (path, created_at, status, payload) VALUES (?, ?, ?, ?)",
+            (None, datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"), "queued", "manual"),
         )
         report_id = cursor.lastrowid
         conn.commit()
 
-    file_path = await generate_report_pdf(report_id)
-    with get_connection() as conn:
-        conn.execute("UPDATE reports SET path = ? WHERE id = ?", (file_path, report_id))
-        conn.commit()
+    enqueue_report_task(report_id)
 
     return JSONResponse(
-        status_code=201,
-        content={"id": report_id, "file": f"/reports/{report_id}/file"},
+        status_code=202,
+        content={"id": report_id, "status": "queued", "file": f"/reports/{report_id}/file"},
     )
+
+
+@app.get("/reports/{report_id}/status")
+def get_report_status(report_id: int) -> dict[str, Any]:
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM reports WHERE id = ?", (report_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Report not found")
+    return {
+        "id": row["id"],
+        "status": row["status"],
+        "path": row["path"],
+        "error": row["error"],
+        "file": f"/reports/{row['id']}/file" if row["path"] else None,
+    }
 
 
 @app.get("/reports")
