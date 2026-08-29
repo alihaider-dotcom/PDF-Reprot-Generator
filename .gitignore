@@ -3,4 +3,5 @@ __pycache__/
 .venv/
 report.db
 reports/
+"W7 - PDF report generator.pdf"
 .DS_Store
