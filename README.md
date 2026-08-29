@@ -1,36 +1,55 @@
 # PDF Report Generator
 
-This project builds a small report pipeline from SQLite data into a real PDF document. It follows the workshop sequence: query data with SQL, render the report as HTML, print it to PDF with Playwright, store the file on disk, and serve it by link from the API.
+This project turns seed data into a real PDF report using SQLite, SQL aggregation, HTML templating, Playwright PDF rendering, and an API that serves the generated file by link. It also includes the requested background-job stretch pattern so the report can be generated asynchronously instead of blocking the request.
 
-## Dataset chosen
+## Dataset
 
-This project uses the little shop dataset: a SQLite table named `orders` with `id`, `customer`, `product`, `amount`, and `created_at`. The seed script creates 200 random orders covering the last 30 days.
+This project uses the little-shop demo dataset:
+- table: `orders`
+- columns: `id`, `customer`, `product`, `amount`, `created_at`
+- seed data: 200 generated orders from the last 30 days
 
-## Run it locally
+## Quick start
 
 1. Install dependencies:
    ```bash
+   python -m venv .venv
+   . .venv/bin/activate
    python -m pip install -r requirements.txt
    python -m playwright install chromium
    ```
+
 2. Seed the database:
    ```bash
    python seed.py
    ```
+
 3. Start the API:
    ```bash
    uvicorn app:app --host 0.0.0.0 --port 8000
    ```
-4. Generate a report:
+
+4. Check the API root:
+   ```bash
+   curl http://localhost:8000/
+   ```
+
+5. Generate a report:
    ```bash
    curl -i -X POST http://localhost:8000/reports
    ```
-5. Download the PDF:
+
+6. Poll the job status:
+   ```bash
+   curl http://localhost:8000/reports/1/status
+   ```
+
+7. Download the file:
    ```bash
    curl -o my-report.pdf http://localhost:8000/reports/1/file
    ```
 
-## SQL aggregation used
+## SQL used
 
 ```sql
 SELECT COUNT(*) AS total_orders FROM orders;
@@ -50,50 +69,22 @@ GROUP BY date(created_at)
 ORDER BY day ASC;
 ```
 
-## API behaviour
+## API endpoints
 
-- `GET /health` → returns `{ "status": "ok" }`
-- `POST /reports` → enqueues a PDF report job and immediately returns `202` with the job id and status while the PDF is built in the background
-- `GET /reports/:id/status` → returns the job status (`queued`, `running`, `completed`, `failed`)
-- `GET /reports/:id` → returns the metadata row including the downloadable link
-- `GET /reports/:id/file` → serves the PDF file from disk
-- Duplicate requests on the same day return the same `id` and create only one file unless `force` is supplied.
+- `GET /` → API home info
+- `GET /health` → returns `{"status":"ok"}`
+- `POST /reports` → creates or reuses a report for the day, then returns the report id and file link
+- `GET /reports/{id}/status` → shows `queued`, `running`, `completed`, or `failed`
+- `GET /reports/{id}` → returns report metadata
+- `GET /reports/{id}/file` → downloads the PDF file
 
-## Background-job pattern
+## Notes from the workshop
 
-This version demonstrates the exact job pattern discussed in the workshop: the request accepts the work quickly, stores the job state in SQLite, and a background task performs the PDF rendering off-thread instead of blocking the HTTP response. A scheduled daily job also runs at 02:00 to generate a report automatically when needed.
+At the point where a user waits several seconds for the response, this work should move out of the request and into a background job or queue. That is exactly the problem the workshop was teaching: the request should acknowledge the task quickly, while the expensive export runs separately.
 
-The point where I would move this work out of the request is when the report takes long enough to block a user or when multiple users submit it at once; that is where a queue or scheduler becomes the right production pattern.
+The duplicate-check protects against accidental double-clicks and retry storms. A missing check can cause the same report to be generated twice, which can easily lead to duplicate email sends or duplicate invoices for the same customer.
 
-## Proof of download
-
-```bash
-curl -i -X POST http://localhost:8000/reports
-```
-
-Example response:
-
-```json
-{"id":1,"file":"/reports/1/file"}
-```
-
-```bash
-curl -o my-report.pdf http://localhost:8000/reports/1/file
-```
-
-This downloads a real PDF generated from the seeded SQLite data.
-
-## Stage 4 and Stage 5 notes
-
-At what point would I move this work out of the request? I would move it out when the endpoint begins to block users for several seconds or when multiple requests could pile up at once, because the web request becomes fragile and keeps the user waiting.
-
-What problem does the duplicate-check protect against? It protects against accidental double-clicks and retry storms, which can create duplicate invoice or email jobs for the same person; a missing check can easily trigger the same report twice and cost money.
-
-## Stretch: job scheduler notes
-
-The background job pattern is now implemented with a queued status and an automatic daily report task. This mirrors the workshop's AI/job lesson: the HTTP request returns immediately, while the heavy PDF work runs asynchronously in the background.
-
-## Screenshot
+## Screenshot proof
 
 ![Page 1 of the generated PDF](docs/report-screenshot.png)
 

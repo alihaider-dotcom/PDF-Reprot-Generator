@@ -359,6 +359,19 @@ def generate_daily_report() -> None:
     enqueue_report_task(report_id)
 
 
+@app.get("/")
+def root() -> dict[str, str | dict[str, str]]:
+    return {
+        "message": "PDF Report Generator API",
+        "endpoints": {
+            "health": "/health",
+            "create_report": "/reports",
+            "report_status": "/reports/{id}/status",
+            "download_report": "/reports/{id}/file",
+        },
+    }
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
